@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse
 import aiohttp
 from shop_bot.data_manager.remnawave_repository import get_setting, get_user_keys, get_msk_time, get_webapp_settings, get_user, get_referral_count, get_all_hosts, list_squads, get_plans_for_host
 import os
+import math
 from datetime import datetime, timedelta, timezone
 from pydantic import BaseModel
 import uuid
@@ -29,6 +30,7 @@ from shop_bot.data_manager.remnawave_repository import (
 import shop_bot.data_manager.remnawave_repository as rw_repo
 from shop_bot.data_manager.database import get_seller_user, get_device_tiers, get_host
 from shop_bot.modules import remnawave_api
+from shop_bot.modules.yookassa_proxy import create_payment as create_yookassa_payment_via_proxy
 from shop_bot.config import get_purchase_success_text
 import re
 from decimal import Decimal
@@ -37,6 +39,7 @@ from urllib.parse import urlencode
 
 
 logger = logging.getLogger(__name__)
+YOOKASSA_CREATE_TIMEOUT = 20.0
 
 # In-memory storage for temporary auth tokens: {token: user_id}
 TEMP_AUTH_TOKENS = {}
@@ -69,7 +72,7 @@ def calculate_webapp_price(price: float, user_id: int) -> float:
                 price -= price * (discount_percent / 100)
         
         # 2. Referral Discount (First purchase)
-        if user.get('referred_by') and user.get('total_spent', 0) == 0:
+        if user.get('referred_by') and int(user.get('total_months') or 0) == 0:
             ref_discount = get_setting("referral_discount")
             if ref_discount:
                 try:
@@ -83,6 +86,94 @@ def calculate_webapp_price(price: float, user_id: int) -> float:
         
     return round(price, 2)
 
+def _parse_key_expiry(expire_at: Any) -> datetime | None:
+    if not expire_at:
+        return None
+    try:
+        if isinstance(expire_at, (int, float)):
+            value = float(expire_at)
+            if value > 10_000_000_000:
+                value /= 1000
+            return datetime.fromtimestamp(value, tz=timezone(timedelta(hours=3)))
+        if isinstance(expire_at, str):
+            value = expire_at.strip()
+            if not value:
+                return None
+            if value.isdigit():
+                timestamp = int(value)
+                if timestamp > 10_000_000_000:
+                    timestamp /= 1000
+                return datetime.fromtimestamp(timestamp, tz=timezone(timedelta(hours=3)))
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone(timedelta(hours=3)))
+            return parsed.astimezone(timezone(timedelta(hours=3)))
+    except Exception as e:
+        logger.error(f"Error parsing key expiry '{expire_at}': {e}", exc_info=True)
+    return None
+
+def _remaining_subscription_months(key: dict | None) -> float:
+    if not key:
+        return 0.0
+    expire_dt = _parse_key_expiry(key.get('expire_at') or key.get('expiry_date'))
+    if not expire_dt:
+        return 0.0
+    now = get_msk_time()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone(timedelta(hours=3)))
+    remaining = expire_dt - now.astimezone(expire_dt.tzinfo)
+    if remaining.total_seconds() <= 0:
+        return 0.0
+    return float(max(1, math.ceil(remaining.days / 30.44)))
+
+def _tier_extra_price_per_month(device_count: int | None, base_devices: int, tiers: list[dict]) -> float:
+    if not device_count or device_count <= base_devices:
+        return 0.0
+    for tier in tiers:
+        if int(tier.get('device_count') or 0) == int(device_count):
+            return float(max(0, int(device_count) - base_devices) * float(tier.get('price') or 0))
+    return 0.0
+
+async def _get_current_device_count(key: dict | None, host_name: str | None) -> int | None:
+    if not key:
+        return None
+    key_hwid = key.get('hwid_limit')
+    if key_hwid is not None:
+        try:
+            return int(key_hwid)
+        except Exception:
+            pass
+    if key.get('remnawave_user_uuid') and host_name:
+        user_info = await remnawave_api.get_user_by_uuid(key['remnawave_user_uuid'], host_name=host_name)
+        if user_info and user_info.get('hwidDeviceLimit') is not None:
+            return int(user_info.get('hwidDeviceLimit'))
+    return None
+
+async def _calculate_extend_device_upgrade_charge(req: "CreatePaymentRequest", target_device_count: int | None, target_price_per_month: float) -> float:
+    if req.action != 'extend' or not req.key_id or not req.host_name or not target_device_count or target_price_per_month <= 0:
+        return 0.0
+    host_data = get_host(req.host_name)
+    if not host_data or host_data.get('device_mode') != 'tiers':
+        return 0.0
+    key = get_key_by_id(req.key_id)
+    from shop_bot.data_manager import database
+    base_devices = int(database.get_setting(f"base_device_{req.host_name}", "1"))
+    tiers = get_device_tiers(req.host_name)
+    current_device_count = await _get_current_device_count(key, req.host_name)
+    current_price_per_month = _tier_extra_price_per_month(current_device_count, base_devices, tiers)
+    diff_per_month = max(0.0, float(target_price_per_month) - current_price_per_month)
+    if diff_per_month <= 0:
+        return 0.0
+    return round(diff_per_month * _remaining_subscription_months(key), 2)
+
+async def _create_yookassa_payment(payload: dict, idempotence_key: str):
+    try:
+        timeout_raw = get_setting("yookassa_create_timeout")
+        timeout = float(timeout_raw) if timeout_raw else YOOKASSA_CREATE_TIMEOUT
+    except Exception:
+        timeout = YOOKASSA_CREATE_TIMEOUT
+    return await create_yookassa_payment_via_proxy(YookassaPayment, payload, idempotence_key, timeout)
+
 # ===== HELPER FUNCTIONS FOR PAYMENT PROCESS =====
 async def notify_admin_of_purchase(bot: Bot, metadata: dict):
     from shop_bot.bot.handlers import notify_admin_of_purchase as bot_notify
@@ -90,7 +181,7 @@ async def notify_admin_of_purchase(bot: Bot, metadata: dict):
 
 async def process_successful_payment(bot: Bot, metadata: dict):
     from shop_bot.bot.handlers import process_successful_payment as bot_process
-    await bot_process(bot, metadata)
+    return await bot_process(bot, metadata)
 
 async def _send_telegram_message(user_id: int, text: str, reply_markup=None, photo=None):
     token = get_setting("telegram_bot_token")
@@ -1680,6 +1771,7 @@ async def api_create_payment(req: CreatePaymentRequest):
         
         if tier_price_per_month > 0:
             final_price += tier_price_per_month * months
+            final_price += await _calculate_extend_device_upgrade_charge(req, tier_device_count, tier_price_per_month)
             
         # --- APPLY PROMO DISCOUNT ---
         if req.promo_code:
@@ -1714,15 +1806,17 @@ async def api_create_payment(req: CreatePaymentRequest):
                 "capture": True, "description": comment, "metadata": meta
             }
             try:
-                pay_obj = YookassaPayment.create(payload, pid)
+                logger.info(f"YooKassa create payment start: user_id={user_id}, payment_id={pid}, amount={final_price:.2f}")
+                pay_obj = await _create_yookassa_payment(payload, pid)
                 pay_url = pay_obj.confirmation.confirmation_url
+                logger.info(f"YooKassa create payment success: user_id={user_id}, payment_id={pid}")
                 
                 kb = create_payment_keyboard(pay_url)
                 await _send_telegram_message(user_id, f"<b>Оплата через ЮKassa</b>\n\nСумма: <b>{final_price:.2f} RUB</b>\n\n<i>Вы можете оплатить счет здесь или в WebApp.</i>", kb)
                 
                 return {"ok": True, "payment_url": pay_url, "payment_id": pid, "message": "Счёт создан"}
             except Exception as e:
-                logger.error(f"YooKassa error: {e}")
+                logger.error(f"YooKassa error: {e}", exc_info=True)
                 return {"ok": False, "error": f"Ошибка YooKassa: {e}"}
 
         # --- Platega ---

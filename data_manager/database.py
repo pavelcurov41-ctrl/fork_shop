@@ -500,6 +500,9 @@ def initialize_db():
                 "admin_telegram_ids": None,
                 "yookassa_shop_id": None,
                 "yookassa_secret_key": None,
+                "yookassa_proxies": "",
+                "yookassa_active_proxy": "",
+                "yookassa_proxy_status": "",
                 "sbp_enabled": "false",
                 "cryptobot_token": None,
                 "heleket_merchant_id": None,
@@ -2887,14 +2890,70 @@ def find_and_complete_ton_transaction(payment_id: str, amount_ton: float) -> dic
 
 # ===== LOG_TRANSACTION =====
 def log_transaction(username: str, transaction_id: str | None, payment_id: str | None, user_id: int, status: str, amount_rub: float, amount_currency: float | None, currency_name: str | None, payment_method: str, metadata: str):
-    _exec(
+    cursor = _exec(
         """INSERT INTO transactions
            (username, transaction_id, payment_id, user_id, status, amount_rub, amount_currency, currency_name, payment_method, metadata, created_date)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (username, transaction_id, payment_id, user_id, status, amount_rub, amount_currency, currency_name, payment_method, metadata, get_msk_time().replace(tzinfo=None).replace(microsecond=0)),
         f"Не удалось залогировать транзакцию для пользователя {user_id}"
     )
+    return cursor is not None
 # ===========================
+
+def credit_balance_and_log_transaction(
+    *,
+    username: str,
+    payment_id: str,
+    user_id: int,
+    amount_rub: float,
+    payment_method: str,
+    status: str,
+    metadata: str,
+) -> bool:
+    if not payment_id:
+        logging.error(f"Нельзя атомарно зачислить баланс пользователю {user_id}: пустой payment_id")
+        return False
+    try:
+        with sqlite3.connect(DB_FILE, timeout=30.0) as conn:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("SELECT 1 FROM transactions WHERE payment_id = ? LIMIT 1", (payment_id,))
+            if cursor.fetchone():
+                conn.rollback()
+                logging.warning(f"Платеж {payment_id} уже есть в истории, повторное зачисление баланса заблокировано")
+                return False
+            cursor.execute(
+                "UPDATE users SET balance = COALESCE(balance, 0) + ? WHERE telegram_id = ?",
+                (float(amount_rub), int(user_id)),
+            )
+            if cursor.rowcount <= 0:
+                conn.rollback()
+                logging.error(f"Не удалось зачислить {amount_rub:.2f} RUB на баланс пользователя {user_id}: пользователь не найден")
+                return False
+            cursor.execute(
+                """INSERT INTO transactions
+                   (username, transaction_id, payment_id, user_id, status, amount_rub, amount_currency, currency_name, payment_method, metadata, created_date)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    username,
+                    None,
+                    payment_id,
+                    int(user_id),
+                    status,
+                    float(amount_rub),
+                    None,
+                    None,
+                    payment_method,
+                    metadata,
+                    get_msk_time().replace(tzinfo=None).replace(microsecond=0),
+                ),
+            )
+            conn.commit()
+            logging.info(f"Баланс пользователя {user_id} атомарно пополнен на {amount_rub:.2f} RUB по платежу {payment_id}")
+            return True
+    except sqlite3.Error as e:
+        logging.error(f"Ошибка атомарного зачисления баланса по платежу {payment_id}: {e}")
+        return False
 
 # ===== CHECK_TRANSACTION_EXISTS =====
 def check_transaction_exists(payment_id: str) -> bool:

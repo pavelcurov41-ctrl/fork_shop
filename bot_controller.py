@@ -13,6 +13,7 @@ from shop_bot.bot.handlers import get_user_router
 from shop_bot.bot.admin_handlers import get_admin_router
 from shop_bot.bot.middlewares import BanMiddleware
 from shop_bot.bot import handlers
+from shop_bot.modules import yookassa_proxy
 from shop_bot.webhook_server.modules.security import get_security_router
 try:
     from shop_bot.webapp.handlers import app as webapp_app
@@ -136,6 +137,7 @@ class BotController:
             if yookassa_enabled:
                 Configuration.account_id = yookassa_shop_id
                 Configuration.secret_key = yookassa_secret_key
+                asyncio.run_coroutine_threadsafe(yookassa_proxy.start_yookassa_proxy_monitor(), self._loop)
             
             handlers.PAYMENT_METHODS = {
                 "yookassa": yookassa_enabled,
@@ -185,6 +187,11 @@ class BotController:
             self._webapp_server.should_exit = True
             self._webapp_server = None
             self._webapp_thread = None
+
+        try:
+            asyncio.run_coroutine_threadsafe(yookassa_proxy.stop_yookassa_proxy_monitor(), self._loop).result(timeout=2)
+        except Exception as e:
+            logger.warning(f"Ошибка остановки проверки прокси YooKassa: {e}")
 
         try:
             asyncio.run_coroutine_threadsafe(self._dp.stop_polling(), self._loop).result(timeout=2)

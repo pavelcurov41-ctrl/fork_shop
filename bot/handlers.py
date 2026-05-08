@@ -1,5 +1,6 @@
 import logging
 import os
+import math
 import uuid
 import qrcode
 import aiohttp
@@ -70,7 +71,7 @@ from shop_bot.data_manager.remnawave_repository import (
     get_device_tier_by_id,
     redeem_universal_promo,
 )
-from shop_bot.data_manager.database import get_seller_user, adjust_user_balance
+from shop_bot.data_manager.database import get_seller_user, adjust_user_balance, credit_balance_and_log_transaction
 
 from shop_bot.config import (
     get_profile_text,
@@ -84,6 +85,7 @@ from shop_bot.config import (
 )
 from shop_bot.data_manager import remnawave_repository as rw_repo
 from shop_bot.modules import remnawave_api
+from shop_bot.modules.yookassa_proxy import create_payment as create_yookassa_payment_via_proxy
 
 TELEGRAM_BOT_USERNAME = None
 PAYMENT_METHODS = None
@@ -91,6 +93,7 @@ ADMIN_ID = None
 CRYPTO_BOT_TOKEN = get_setting("cryptobot_token")
 
 logger = logging.getLogger(__name__)
+YOOKASSA_CREATE_TIMEOUT = 20.0
 
 user_command_times = {}
 user_blocked_until = {}
@@ -101,6 +104,96 @@ user_spam_level = {}
 def safe_str(val):
     if val is None: return ""
     return str(val)
+
+def _parse_key_expiry(expire_at):
+    if not expire_at:
+        return None
+    try:
+        if isinstance(expire_at, (int, float)):
+            value = float(expire_at)
+            if value > 10_000_000_000:
+                value /= 1000
+            return datetime.fromtimestamp(value, tz=timezone(timedelta(hours=3)))
+        value = str(expire_at).strip()
+        if not value:
+            return None
+        if value.isdigit():
+            timestamp = int(value)
+            if timestamp > 10_000_000_000:
+                timestamp /= 1000
+            return datetime.fromtimestamp(timestamp, tz=timezone(timedelta(hours=3)))
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone(timedelta(hours=3)))
+        return parsed.astimezone(timezone(timedelta(hours=3)))
+    except Exception as e:
+        logger.error(f"Error parsing key expiry '{expire_at}': {e}", exc_info=True)
+    return None
+
+def _remaining_subscription_months(key: dict | None) -> float:
+    if not key:
+        return 0.0
+    expire_dt = _parse_key_expiry(key.get('expire_at') or key.get('expiry_date'))
+    if not expire_dt:
+        return 0.0
+    now = get_msk_time()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone(timedelta(hours=3)))
+    remaining = expire_dt - now.astimezone(expire_dt.tzinfo)
+    if remaining.total_seconds() <= 0:
+        return 0.0
+    return float(max(1, math.ceil(remaining.days / 30.44)))
+
+def _tier_extra_price_per_month(device_count: int | None, base_devices: int, tiers: list[dict]) -> float:
+    if not device_count or device_count <= base_devices:
+        return 0.0
+    for tier in tiers:
+        if int(tier.get('device_count') or 0) == int(device_count):
+            return float(max(0, int(device_count) - base_devices) * float(tier.get('price') or 0))
+    return 0.0
+
+async def _get_current_device_count(key: dict | None, host_name: str | None) -> int | None:
+    if not key:
+        return None
+    key_hwid = key.get('hwid_limit')
+    if key_hwid is not None:
+        try:
+            return int(key_hwid)
+        except Exception:
+            pass
+    if key.get('remnawave_user_uuid') and host_name:
+        user_info = await remnawave_api.get_user_by_uuid(key['remnawave_user_uuid'], host_name=host_name)
+        if user_info and user_info.get('hwidDeviceLimit') is not None:
+            return int(user_info.get('hwidDeviceLimit'))
+    return None
+
+async def _calculate_extend_device_upgrade_charge(data: dict) -> Decimal:
+    if data.get('action') != 'extend' or not data.get('key_id') or not data.get('host_name') or not data.get('tier_device_count'):
+        return Decimal("0.00")
+    target_price_per_month = Decimal(str(data.get('tier_price') or 0))
+    if target_price_per_month <= 0:
+        return Decimal("0.00")
+    host_name = data.get('host_name')
+    host_data = get_host(host_name)
+    if not host_data or host_data.get('device_mode') != 'tiers':
+        return Decimal("0.00")
+    key = rw_repo.get_key_by_id(int(data.get('key_id')))
+    base_devices = int(get_setting(f"base_device_{host_name}") or "1")
+    tiers = get_device_tiers(host_name)
+    current_device_count = await _get_current_device_count(key, host_name)
+    current_price_per_month = Decimal(str(_tier_extra_price_per_month(current_device_count, base_devices, tiers)))
+    diff_per_month = target_price_per_month - current_price_per_month
+    if diff_per_month <= 0:
+        return Decimal("0.00")
+    return (diff_per_month * Decimal(str(_remaining_subscription_months(key)))).quantize(Decimal("0.01"))
+
+async def _create_yookassa_payment(payload: dict, idempotence_key: str):
+    try:
+        timeout_raw = get_setting("yookassa_create_timeout")
+        timeout = float(timeout_raw) if timeout_raw else YOOKASSA_CREATE_TIMEOUT
+    except Exception:
+        timeout = YOOKASSA_CREATE_TIMEOUT
+    return await create_yookassa_payment_via_proxy(Payment, payload, idempotence_key, timeout)
 
 def get_device_emoji(user_agent: str = "", platform: str = "", device_model: str = "") -> str:
     combined = f"{user_agent} {platform} {device_model}".lower()
@@ -235,7 +328,7 @@ def calculate_order_price(plan: dict, user_data: dict, promo_code: str = None, p
     except Exception as e:
         logger.error(f"Error in calculate_order_price discount block: {e}")
 
-    if user_data.get('referred_by') and user_data.get('total_spent', 0) == 0:
+    if user_data.get('referred_by') and int(user_data.get('total_months') or 0) == 0:
         try:
             discount_percentage = Decimal(get_setting("referral_discount") or "0")
             if discount_percentage > 0:
@@ -986,7 +1079,9 @@ def get_user_router() -> Router:
             }
             if receipt: payment_payload['receipt'] = receipt
             
-            payment = Payment.create(payment_payload, payment_id)
+            logger.info(f"YooKassa create payment start: user_id={user_id}, payment_id={payment_id}, amount={amount:.2f}")
+            payment = await _create_yookassa_payment(payment_payload, payment_id)
+            logger.info(f"YooKassa create payment success: user_id={user_id}, payment_id={payment_id}")
             payment_image = get_setting("payment_image")
             await smart_edit_message(callback.message, "💳 <b>Оплата через ЮKassa</b>\nНажмите на кнопку ниже для оплаты картой или через СБП:", get_payment_keyboard("YooKassa", payment.confirmation.confirmation_url, back_callback="back_to_topup_options"), payment_image)
         except Exception as e:
@@ -2594,7 +2689,8 @@ def get_user_router() -> Router:
         
         price = calculate_order_price(plan, user, data.get('promo_code'), data.get('promo_discount', 0))
         months = int(plan.get('months') or 1)
-        price += Decimal(str(data.get('tier_price', 0))) * months
+        price += Decimal(str(data.get('tier_price') or 0)) * months
+        price += await _calculate_extend_device_upgrade_charge(data)
         await state.update_data(final_price=float(price))
         
         balance = get_balance(message.chat.id)
@@ -2735,7 +2831,9 @@ def get_user_router() -> Router:
             payload = {"amount": {"value": f"{price:.2f}", "currency": "RUB"}, "confirmation": {"type": "redirect", "return_url": f"https://t.me/{TELEGRAM_BOT_USERNAME}"}, "capture": True, "description": comment, "metadata": meta}
             if email and is_valid_email(email): payload['receipt'] = {"customer": {"email": email}, "items": [{"description": comment, "quantity": "1.00", "amount": {"value": f"{price:.2f}", "currency": "RUB"}, "vat_code": "1", "payment_subject": "service", "payment_mode": "full_payment"}]}
             
-            pay_obj = Payment.create(payload, pid)
+            logger.info(f"YooKassa create payment start: user_id={callback.from_user.id}, payment_id={pid}, amount={price:.2f}")
+            pay_obj = await _create_yookassa_payment(payload, pid)
+            logger.info(f"YooKassa create payment success: user_id={callback.from_user.id}, payment_id={pid}")
             await smart_edit_message(callback.message, "💳 <b>Оплата через ЮKassa</b>\nНажмите на кнопку ниже для оплаты картой или через СБП:", get_payment_keyboard("YooKassa", pay_obj.confirmation.confirmation_url, back_callback="back_to_payment_options"), get_setting("payment_image"))
         except Exception as e:
             logger.error(f"YooKassa Ошибка: {e}", exc_info=True)
@@ -3170,6 +3268,42 @@ async def notify_admin_of_purchase(bot: Bot, metadata: dict):
     except Exception as e: logger.warning(f"Ошибка уведомления админа: {e}")
 # ===== Конец функции notify_admin_of_purchase =====
 
+async def _credit_paid_order_to_balance(bot: Bot | None, metadata: dict, uid: int, price: float, pay_method: str | None, reason: str, proc_msg=None) -> bool:
+    pay_id = str(metadata.get('payment_id') or uuid.uuid4())
+    user_info = get_user(uid) or {}
+    username = user_info.get('username') or f"@{uid}"
+    meta_for_log = {
+        "action": "payment_fallback_to_balance",
+        "original_action": metadata.get('action'),
+        "reason": reason,
+        "plan_id": metadata.get('plan_id'),
+        "host": metadata.get('host_name'),
+        "host_name": metadata.get('host_name'),
+        "months": metadata.get('months'),
+    }
+    credited = credit_balance_and_log_transaction(
+        username=username,
+        payment_id=pay_id,
+        user_id=uid,
+        amount_rub=float(price),
+        payment_method=pay_method or 'Unknown',
+        status='credited_to_balance',
+        metadata=json.dumps(meta_for_log, ensure_ascii=False),
+    )
+    if credited:
+        logger.error(f"Платеж {pay_id}: {price:.2f} RUB зачислено на баланс пользователя {uid}. Причина: {reason}")
+        if proc_msg and bot:
+            try:
+                await proc_msg.edit_text("⚠️ <b>Оплата прошла, но ключ не был выдан</b>\nСумма автоматически зачислена на ваш баланс в боте. Попробуйте оплатить с баланса или обратитесь в поддержку.")
+            except Exception:
+                pass
+        elif bot and not str(uid).startswith("999"):
+            try:
+                await bot.send_message(uid, "⚠️ <b>Оплата прошла, но ключ не был выдан</b>\nСумма автоматически зачислена на ваш баланс в боте. Попробуйте оплатить с баланса или обратитесь в поддержку.")
+            except Exception:
+                pass
+    return credited or check_transaction_exists(pay_id)
+
 # ===== ФИНАЛЬНАЯ ОБРАБОТКА УСПЕШНОГО ПЛАТЕЖА =====
 # Маршрутизирует выполнение заказа: пополнение баланса, создание нового ключа или продление существующего
 async def process_successful_payment(bot: Bot | None, metadata: dict) -> bool:
@@ -3196,12 +3330,22 @@ async def process_successful_payment(bot: Bot | None, metadata: dict) -> bool:
 
         # --- ПОПОЛНЕНИЕ БАЛАНСА ---
         if action == "top_up":
-            if not add_to_balance(uid, float(price)):
+            user_info = get_user(uid); username = (user_info.get('username') if user_info else '') or f"@{uid}"
+            topup_logged = credit_balance_and_log_transaction(
+                username=username,
+                payment_id=str(pay_id or uuid.uuid4()),
+                user_id=uid,
+                amount_rub=float(price),
+                payment_method=pay_method or 'Unknown',
+                status='paid',
+                metadata=json.dumps({"action": "top_up"}, ensure_ascii=False),
+            )
+            if not topup_logged:
+                if pay_id and check_transaction_exists(pay_id):
+                    logger.warning(f"Пополнение {pay_id} уже было обработано.")
+                    return True
                 logger.error(f"Ошибка баланса: Не удалось пополнить счет для {uid}")
                 return False
-            
-            user_info = get_user(uid); username = (user_info.get('username') if user_info else '') or f"@{uid}"
-            log_transaction(username=username, transaction_id=None, payment_id=str(uuid.uuid4()), user_id=uid, status='paid', amount_rub=float(price), amount_currency=None, currency_name=None, payment_method=pay_method or 'Unknown', metadata=json.dumps({"action": "top_up"}))
             
             # Реферальные начисления за пополнение
             if (pay_method or '').lower() != 'balance':
@@ -3270,8 +3414,8 @@ async def process_successful_payment(bot: Bot | None, metadata: dict) -> bool:
             else:
                 key = rw_repo.get_key_by_id(kid)
                 if not key:
-                    if proc_msg and bot: await proc_msg.edit_text("❌ Ключ для продления не найден.")
-                    return False
+                    await _credit_paid_order_to_balance(bot, metadata, uid, price, pay_method, "extend_key_not_found", proc_msg)
+                    return True
                 c_email = key['key_email']
 
             hw_lim, tr_lim_gb, days = None, None, int(months * 30)
@@ -3299,24 +3443,18 @@ async def process_successful_payment(bot: Bot | None, metadata: dict) -> bool:
                 external_squad_uuid=external_squad
             )
             if not res:
-                add_to_balance(uid, float(price))
-                logger.error(f"Возврат средств: {price} RUB возвращено пользователю {uid} (ошибка API VPN)")
-                if proc_msg and bot: await proc_msg.edit_text("❌ <b>Ошибка на стороне VPN-сервера</b>\nКлюч не был выдан. Средства возвращены на ваш баланс в боте.")
-                return False
+                await _credit_paid_order_to_balance(bot, metadata, uid, price, pay_method, "vpn_api_empty_response", proc_msg)
+                return True
 
             if action == "new":
                 kid = rw_repo.record_key_from_payload(user_id=uid, payload=res, host_name=host)
                 if not kid: 
-                    add_to_balance(uid, float(price))
-                    logger.error(f"Возврат средств: {price} RUB возвращено пользователю {uid} (ошибка БД нового ключа)")
-                    if proc_msg and bot: await proc_msg.edit_text("❌ При сохранении ключа произошла системная ошибка. Средства возвращены на баланс.")
-                    return False
+                    await _credit_paid_order_to_balance(bot, metadata, uid, price, pay_method, "key_db_record_failed", proc_msg)
+                    return True
             else:
                 if not rw_repo.update_key(kid, remnawave_user_uuid=res['client_uuid'], expire_at_ms=res['expiry_timestamp_ms']): 
-                    add_to_balance(uid, float(price))
-                    logger.error(f"Возврат средств: {price} RUB возвращено пользователю {uid} (ошибка обновления БД)")
-                    if proc_msg and bot: await proc_msg.edit_text("❌ Ошибка обновления данных ключа в системе. Средства возвращены на баланс.")
-                    return False
+                    await _credit_paid_order_to_balance(bot, metadata, uid, price, pay_method, "key_db_update_failed", proc_msg)
+                    return True
 
             # Реферальные начисления за покупку
             if (pay_method or '').lower() != 'balance':
@@ -3389,11 +3527,8 @@ async def process_successful_payment(bot: Bot | None, metadata: dict) -> bool:
             return True
         except Exception as e:
             logger.error(f"Ошибка логики VPN ({uid}): {e}", exc_info=True)
-            if not str(uid).startswith("999"):
-                try:
-                    if bot: await bot.send_message(uid, "❌ <b>Ошибка при выдаче ключа</b>\nВаша оплата зафиксирована, но произошел сбой при создании конфигурации. Свяжитесь с поддержкой.")
-                except Exception: pass
-            return False
+            await _credit_paid_order_to_balance(bot, metadata, uid, price, pay_method, "unhandled_key_issue_error", proc_msg)
+            return True
     except Exception as e:
         logger.error(f"Глобальная ошибка обработки платежа: {e}", exc_info=True)
         return False

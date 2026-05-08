@@ -88,7 +88,7 @@ ALL_SETTINGS_KEYS = [
     "panel_login", "panel_password", "about_text", "terms_url", "privacy_url",
     "support_user", "support_text", "channel_url", "telegram_bot_token",
     "telegram_bot_username", "admin_telegram_id", "yookassa_shop_id",
-    "yookassa_secret_key", "sbp_enabled", "receipt_email", "cryptobot_token",
+    "yookassa_secret_key", "yookassa_proxies", "yookassa_active_proxy", "yookassa_proxy_status", "sbp_enabled", "receipt_email", "cryptobot_token",
     "heleket_merchant_id", "heleket_api_key", "domain", "referral_percentage",
     "referral_discount", "ton_wallet_address", "tonapi_key", "force_subscription", "trial_enabled", "trial_duration_days", "trial_host_id", "trial_traffic_limit_gb", "trial_hwid_limit", "enable_referrals", "minimum_withdrawal",
 
@@ -2389,6 +2389,31 @@ def create_webhook_app(bot_controller_instance):
             flash(f"Не удалось удалить тикет #{ticket_id}.", 'danger')
             return redirect(url_for('support_ticket_page', ticket_id=ticket_id))
 
+    @flask_app.route('/check-yookassa-proxies', methods=['POST'])
+    @login_required
+    def check_yookassa_proxies():
+        try:
+            import asyncio
+            from shop_bot.modules import yookassa_proxy
+            # Run in existing loop or create new one
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    import concurrent.futures
+                    with concurrent.futures.ThreadPoolExecutor() as executor:
+                        future = executor.submit(asyncio.run, yookassa_proxy.check_yookassa_proxies())
+                        result = future.result(timeout=30)
+                else:
+                    result = loop.run_until_complete(yookassa_proxy.check_yookassa_proxies())
+            except RuntimeError:
+                result = asyncio.run(yookassa_proxy.check_yookassa_proxies())
+            
+            status = get_setting("yookassa_proxy_status") or "Проверка завершена"
+            return {"ok": True, "status": status}
+        except Exception as e:
+            logger.error(f"Manual YooKassa proxy check error: {e}", exc_info=True)
+            return {"ok": False, "error": str(e)}
+
     @flask_app.route('/settings', methods=['GET', 'POST'])
     @login_required
     def settings_page():
@@ -3378,17 +3403,33 @@ def create_webhook_app(bot_controller_instance):
         try:
             event_json = request.json
             if event_json.get("event") == "payment.succeeded":
-                metadata = event_json.get("object", {}).get("metadata", {})
+                payment_obj = event_json.get("object", {}) or {}
+                metadata = payment_obj.get("metadata", {}) or {}
+                payment_id = metadata.get("payment_id")
+                if not payment_id:
+                    logger.warning("YooKassa вебхук: отсутствует payment_id в metadata")
+                    return 'OK', 200
                 
                 bot = _bot_controller.get_bot_instance()
                 payment_processor = handlers.process_successful_payment
+                loop = current_app.config.get('EVENT_LOOP')
+                if bot is None or payment_processor is None or not loop or not loop.is_running():
+                    logger.error("YooKassa вебхук: бот или цикл событий недоступны, pending не закрыт")
+                    return 'Service Unavailable', 503
 
-                if metadata and bot is not None and payment_processor is not None:
-                    loop = current_app.config.get('EVENT_LOOP')
-                    if loop and loop.is_running():
-                        asyncio.run_coroutine_threadsafe(payment_processor(bot, metadata), loop)
-                    else:
-                        logger.error("YooKassa вебхук: цикл событий недоступен!")
+                metadata = find_and_complete_pending_transaction(payment_id)
+                if not metadata:
+                    logger.warning(f"YooKassa вебхук: pending-транзакция {payment_id} не найдена или уже обработана")
+                    return 'OK', 200
+
+                future = asyncio.run_coroutine_threadsafe(payment_processor(bot, metadata), loop)
+                def _log_yookassa_processing_result(done_future):
+                    try:
+                        if done_future.result() is not True:
+                            logger.error(f"YooKassa вебхук: обработчик платежа {payment_id} завершился без подтверждения")
+                    except Exception as e:
+                        logger.error(f"YooKassa вебхук: ошибка фоновой обработки платежа {payment_id}: {e}", exc_info=True)
+                future.add_done_callback(_log_yookassa_processing_result)
             return 'OK', 200
         except Exception as e:
             logger.error(f"Ошибка в обработчике вебхука YooKassa: {e}", exc_info=True)
